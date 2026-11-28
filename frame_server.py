@@ -8,6 +8,7 @@ no control endpoints. Put it behind a reverse proxy that only forwards /frame/*.
 
   GET /frame/today.bin   raw 1-bit buffer (see FORMAT below); 48,000 bytes at 800x480
   GET /frame/today.png   the same image as a PNG, for checking by eye
+  GET /frame/firmware/<file>  ESP32 firmware updates (signed manifest + images), if FIRMWARE_DIR is set
   GET /health            liveness probe
 
 Each frame can ask for its own panel size and border inset with query parameters:
@@ -24,6 +25,10 @@ first, bit 1 = white, bit 0 = black. No header. Each row is ceil(width / 8) byte
 width is not a multiple of 8 the unused low bits of the last byte in a row are padding.
 
 "Today" is the server's local date, so set TZ for the container.
+
+FIRMWARE: files published by pokeframe-esp32's scripts/publish.sh (manifest.txt, pokeframe-<n>.bin) are
+served as-is from FIRMWARE_DIR (mount it read-only). Only plain file names in that one directory are served.
+The server does not check them: frames verify the manifest's signature and the image hash themselves.
 """
 
 import sys
@@ -35,6 +40,7 @@ sys.modules["waveshare_epd"] = None
 import hashlib
 import logging
 import os
+import re
 import threading
 from datetime import date, datetime
 from io import BytesIO
@@ -42,12 +48,16 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import FileResponse
 
 from pokemon_eink_calendar import PokemonEInkCalendar
 
 HERE = Path(__file__).resolve().parent
 CONFIG_FILE = os.environ.get("FRAME_SERVER_CONFIG", str(HERE / "frame_server_config.json"))
 CACHE_CONTROL = "public, max-age=600"
+FIRMWARE_DIR = os.environ.get("FIRMWARE_DIR", "")
+FIRMWARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+FIRMWARE_TYPES = {".txt": "text/plain; charset=utf-8", ".bin": "application/octet-stream"}
 
 # Limits on what a frame may ask for. The layout needs at least 400x300 of content
 # (see create_display_image) and the renderer clamps the inset to 0-100.
@@ -150,7 +160,7 @@ class FrameRenderer:
         return (day, raw, png.getvalue(), etag)
 
 
-def create_app(config_file=CONFIG_FILE):
+def create_app(config_file=CONFIG_FILE, firmware_dir=FIRMWARE_DIR):
     renderer = FrameRenderer(config_file)
     # Docs and schema routes off: this server serves two images and a health check.
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -187,6 +197,18 @@ def create_app(config_file=CONFIG_FILE):
     @app.get("/frame/today.png")
     def frame_png(request: Request):
         return serve(request, png=True)
+
+    @app.get("/frame/firmware/{name}")
+    def firmware(name: str):
+        not_found = Response(status_code=404)
+        if not firmware_dir or not FIRMWARE_NAME.match(name):
+            return not_found
+        media_type = FIRMWARE_TYPES.get(Path(name).suffix)
+        path = Path(firmware_dir) / name
+        if media_type is None or not path.is_file():
+            return not_found
+        # no-cache: a new manifest must reach frames on their next wake
+        return FileResponse(path, media_type=media_type, headers={"Cache-Control": "no-cache"})
 
     renderer.today()  # render at startup so the first request is fast and bad config fails early
     return app
