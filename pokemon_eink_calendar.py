@@ -906,20 +906,26 @@ class PokemonEInkCalendar:
         """The date shown on the frame"""
         return datetime.now()
 
-    def create_display_image(self):
+    def create_display_image(self, width=None, height=None, inset=None):
         """Create the e-ink display image: the sprite on the left; a calendar-leaf date,
         the Pokemon's number, name and types and its Pokedex entry on the right.
 
         Layout is done by picolay. Every size derives from the content height, so the
         same design holds from a 100px-inset 800x480 panel up to a bare 880x528 one.
         Flat areas use only the panel's own colours, which it shows without dithering.
+
+        width, height and inset override the configured panel size and border inset for
+        this one image (the frame server passes what each ESP32 frame asks for).
         """
-        base_W, base_H = self.display_width, self.display_height  # e.g. 880 × 528
+        base_W = self.display_width if width is None else int(width)  # e.g. 880 × 528
+        base_H = self.display_height if height is None else int(height)
 
         # Apply border inset configuration
         border_inset = self.config.get('display', {}).get('border_inset', {})
         inset_enabled = border_inset.get('enabled', True)
         inset_pixels = max(0, min(100, border_inset.get('pixels', 0)))  # clamp to 0-100
+        if inset is not None:
+            inset_enabled, inset_pixels = True, max(0, min(100, int(inset)))
 
         # Effective canvas size with inset
         if inset_enabled and inset_pixels > 0:

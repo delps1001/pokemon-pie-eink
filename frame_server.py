@@ -3,15 +3,25 @@
 Read-only image server for ESP32 e-ink frames.
 
 Renders today's Pokemon page with the same code the Raspberry Pi frame uses, as a
-1-bit 800x480 image, and serves it over HTTP. It exposes nothing else: no config,
+1-bit image, and serves it over HTTP. It exposes nothing else: no config,
 no control endpoints. Put it behind a reverse proxy that only forwards /frame/*.
 
-  GET /frame/today.bin   raw 1-bit buffer, 48,000 bytes (see FORMAT below)
+  GET /frame/today.bin   raw 1-bit buffer (see FORMAT below); 48,000 bytes at 800x480
   GET /frame/today.png   the same image as a PNG, for checking by eye
   GET /health            liveness probe
 
-FORMAT of today.bin: 800x480, row-major, 8 pixels per byte, most significant bit first,
-bit 1 = white, bit 0 = black. No header, no padding (800 is a multiple of 8).
+Each frame can ask for its own panel size and border inset with query parameters:
+
+  width=<px>&height=<px>&inset=<px>
+
+Any that are left out come from the config file (display.width/height and
+display.border_inset). Other query parameters (frame diagnostics) are ignored.
+The content area (size minus the inset on every side) must be at least
+MIN_CONTENT_W x MIN_CONTENT_H, or the request is answered with 400.
+
+FORMAT of today.bin: width x height, row-major, 8 pixels per byte, most significant bit
+first, bit 1 = white, bit 0 = black. No header. Each row is ceil(width / 8) bytes; when
+width is not a multiple of 8 the unused low bits of the last byte in a row are padding.
 
 "Today" is the server's local date, so set TZ for the container.
 """
@@ -37,47 +47,106 @@ from pokemon_eink_calendar import PokemonEInkCalendar
 
 HERE = Path(__file__).resolve().parent
 CONFIG_FILE = os.environ.get("FRAME_SERVER_CONFIG", str(HERE / "frame_server_config.json"))
-WIDTH, HEIGHT = 800, 480
 CACHE_CONTROL = "public, max-age=600"
+
+# Limits on what a frame may ask for. The layout needs at least 400x300 of content
+# (see create_display_image) and the renderer clamps the inset to 0-100.
+MIN_SIZE, MAX_WIDTH, MAX_HEIGHT = 200, 1600, 1200
+MAX_INSET = 100
+MIN_CONTENT_W, MIN_CONTENT_H = 400, 300
+MAX_CACHED_SIZES = 16  # distinct (width, height, inset) renders kept per day
+
+
+class BadFrameRequest(ValueError):
+    """The requested size or inset is outside what the renderer can lay out."""
+
+
+def frame_spec(params, default_width, default_height, default_inset):
+    """(width, height, inset) from the request's query parameters, else the defaults."""
+
+    def number(name, default, low, high):
+        raw = params.get(name)
+        if raw is None or raw == "":
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            raise BadFrameRequest(f"{name} must be a whole number of pixels, got {raw!r}")
+        if not low <= value <= high:
+            raise BadFrameRequest(f"{name} must be between {low} and {high}, got {value}")
+        return value
+
+    width = number("width", default_width, MIN_SIZE, MAX_WIDTH)
+    height = number("height", default_height, MIN_SIZE, MAX_HEIGHT)
+    inset = number("inset", default_inset, 0, MAX_INSET)
+    if width - 2 * inset < MIN_CONTENT_W or height - 2 * inset < MIN_CONTENT_H:
+        raise BadFrameRequest(
+            f"{width}x{height} with a {inset}px inset leaves "
+            f"{width - 2 * inset}x{height - 2 * inset} for the picture; "
+            f"at least {MIN_CONTENT_W}x{MIN_CONTENT_H} is needed"
+        )
+    return width, height, inset
 
 
 class FrameRenderer:
-    """Renders the day's image once and keeps it until the date changes."""
+    """Renders the day's image once per requested size and keeps it until the date changes."""
 
     def __init__(self, config_file):
         self.calendar = PokemonEInkCalendar(
             demo_mode=False, config_file=config_file, enable_web_server=False
         )
+        if self.calendar.color_mode != "monochrome":
+            raise RuntimeError("frame server config must use a monochrome display")
+        inset_config = self.calendar.config.get("display", {}).get("border_inset", {})
+        inset = inset_config.get("pixels", 0) if inset_config.get("enabled", True) else 0
+        self.default_spec = frame_spec(
+            {}, self.calendar.display_width, self.calendar.display_height,
+            max(0, min(MAX_INSET, int(inset))),
+        )
         self._lock = threading.Lock()
         self._day = None
-        self._frame = None
+        self._frames = {}  # (width, height, inset) -> frame, all for self._day
 
-    def today(self):
-        """Return (day, bin_bytes, png_bytes, etag) for the current local date."""
+    def spec(self, params):
+        """(width, height, inset) for a request; raises BadFrameRequest."""
+        return frame_spec(params, *self.default_spec)
+
+    def today(self, spec=None):
+        """Return (day, bin_bytes, png_bytes, etag) for the current local date at spec."""
+        spec = spec or self.default_spec
         with self._lock:
             while True:
                 day = datetime.now().date()
-                if day == self._day:
-                    return self._frame
-                self._frame = self._render(day)
-                self._day = day
-                # If midnight passed while rendering, loop and render the new day.
-                if datetime.now().date() == day:
-                    return self._frame
+                if day != self._day:
+                    self._frames = {}
+                    self._day = day
+                frame = self._frames.get(spec)
+                if frame is not None:
+                    return frame
+                frame = self._render(day, *spec)
+                if datetime.now().date() != day:
+                    continue  # midnight passed while rendering: render the new day
+                if len(self._frames) >= MAX_CACHED_SIZES:
+                    self._frames.pop(next(iter(self._frames)))  # drop the oldest size
+                self._frames[spec] = frame
+                return frame
 
-    def _render(self, day: date):
-        image = self.calendar.create_display_image()
-        if image.size != (WIDTH, HEIGHT):
-            raise RuntimeError(f"unexpected image size {image.size}, expected {(WIDTH, HEIGHT)}")
+    def _render(self, day: date, width: int, height: int, inset: int):
+        image = self.calendar.create_display_image(width=width, height=height, inset=inset)
+        if image.size != (width, height):
+            raise RuntimeError(f"unexpected image size {image.size}, expected {(width, height)}")
         if image.mode != "1":
             raise RuntimeError(f"unexpected image mode {image.mode}, expected 1-bit")
-        raw = image.tobytes()  # 1-bit, MSB first, 1 = white
-        if len(raw) != WIDTH * HEIGHT // 8:
+        raw = image.tobytes()  # 1-bit, MSB first, 1 = white, rows padded to whole bytes
+        if len(raw) != (width + 7) // 8 * height:
             raise RuntimeError(f"unexpected buffer length {len(raw)}")
         png = BytesIO()
         image.save(png, format="PNG")
-        etag = '"%s-%s"' % (day.isoformat(), hashlib.sha1(raw).hexdigest()[:12])
-        logging.info("Rendered frame for %s (%d bytes), etag %s", day, len(raw), etag)
+        etag = '"%s-%dx%d-i%d-%s"' % (
+            day.isoformat(), width, height, inset, hashlib.sha1(raw).hexdigest()[:12]
+        )
+        logging.info("Rendered frame for %s at %dx%d inset %d (%d bytes), etag %s",
+                     day, width, height, inset, len(raw), etag)
         return (day, raw, png.getvalue(), etag)
 
 
@@ -86,17 +155,26 @@ def create_app(config_file=CONFIG_FILE):
     # Docs and schema routes off: this server serves two images and a health check.
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-    def respond(request: Request, body: bytes, media_type: str, day: date, etag: str):
+    def serve(request: Request, png: bool):
+        try:
+            spec = renderer.spec(request.query_params)
+        except BadFrameRequest as e:
+            return Response(content=str(e) + "\n", status_code=400, media_type="text/plain")
+        day, raw, png_bytes, etag = renderer.today(spec)
+        width, height, inset = spec
         headers = {
             "ETag": etag,
             "Cache-Control": CACHE_CONTROL,
             "X-Frame-Date": day.isoformat(),
-            "X-Frame-Width": str(WIDTH),
-            "X-Frame-Height": str(HEIGHT),
+            "X-Frame-Width": str(width),
+            "X-Frame-Height": str(height),
+            "X-Frame-Inset": str(inset),
         }
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers=headers)
-        return Response(content=body, media_type=media_type, headers=headers)
+        if png:
+            return Response(content=png_bytes, media_type="image/png", headers=headers)
+        return Response(content=raw, media_type="application/octet-stream", headers=headers)
 
     @app.get("/health")
     def health():
@@ -104,13 +182,11 @@ def create_app(config_file=CONFIG_FILE):
 
     @app.get("/frame/today.bin")
     def frame_bin(request: Request):
-        day, raw, _png, etag = renderer.today()
-        return respond(request, raw, "application/octet-stream", day, etag)
+        return serve(request, png=False)
 
     @app.get("/frame/today.png")
     def frame_png(request: Request):
-        day, _raw, png, etag = renderer.today()
-        return respond(request, png, "image/png", day, etag)
+        return serve(request, png=True)
 
     renderer.today()  # render at startup so the first request is fast and bad config fails early
     return app
