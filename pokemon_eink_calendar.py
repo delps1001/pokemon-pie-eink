@@ -719,22 +719,29 @@ class PokemonEInkCalendar:
         logging.warning(f"Pokemon ID {pokemon_id} not found in loaded data")
         return None
 
-    def get_pokemon_info_for_date(self, target_date):
-        """Get Pokemon info for a specific date (useful for planning)"""
+    def get_pokemon_info_for_date(self, target_date, start_pokemon_id=None, start_date=None):
+        """Get Pokemon info for a specific date (useful for planning).
+
+        start_pokemon_id and start_date override the configured start for this one lookup
+        (the frame server passes each ESP32 frame's own); with them the configured
+        custom_pokemon_list is not used, since the frame asked to count from a number.
+        """
         if isinstance(target_date, str):
             target_date = datetime.strptime(target_date, '%Y-%m-%d').date()
-        
-        start_date = self.start_date.date()
+        own_start = start_pokemon_id is not None
+        start_pokemon_id = self.start_pokemon_id if start_pokemon_id is None else start_pokemon_id
+        start_date = self.start_date.date() if start_date is None else start_date
+
         days_since_start = (target_date - start_date).days
-        
+
         if days_since_start < 0:
             days_since_start = 0
-        
-        if self.custom_pokemon_list:
+
+        if self.custom_pokemon_list and not own_start:
             pokemon_index = days_since_start % len(self.custom_pokemon_list)
             return self.custom_pokemon_list[pokemon_index]
         else:
-            start_index = self.find_pokemon_index(self.start_pokemon_id)
+            start_index = self.find_pokemon_index(start_pokemon_id)
             
             if self.cycle_all_pokemon:
                 actual_index = (start_index + days_since_start) % len(self.pokemon_data)
@@ -906,7 +913,7 @@ class PokemonEInkCalendar:
         """The date shown on the frame"""
         return datetime.now()
 
-    def create_display_image(self, width=None, height=None, inset=None):
+    def create_display_image(self, width=None, height=None, inset=None, pokemon=None):
         """Create the e-ink display image: the sprite on the left; a calendar-leaf date,
         the Pokemon's number, name and types and its Pokedex entry on the right.
 
@@ -915,7 +922,8 @@ class PokemonEInkCalendar:
         Flat areas use only the panel's own colours, which it shows without dithering.
 
         width, height and inset override the configured panel size and border inset for
-        this one image (the frame server passes what each ESP32 frame asks for).
+        this one image (the frame server passes what each ESP32 frame asks for), and so
+        does pokemon (a pokemon_data entry) for today's Pokemon.
         """
         base_W = self.display_width if width is None else int(width)  # e.g. 880 × 528
         base_H = self.display_height if height is None else int(height)
@@ -950,7 +958,7 @@ class PokemonEInkCalendar:
         sprite_column = min(column_height, int(W * 0.46))  # the sprite column is never narrower than this
         min_info_width = u(208)                            # nor does it leave the text less than this
 
-        pokemon = self.get_current_pokemon()
+        pokemon = pokemon or self.get_current_pokemon()
         shiny_today = self.is_shiny(pokemon)
         types = pokemon.get('types') or []
 
