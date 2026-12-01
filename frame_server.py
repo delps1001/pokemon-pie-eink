@@ -17,6 +17,15 @@ Each frame can ask for its own panel size and border inset with query parameters
 
 Any that are left out come from the config file (display.width/height and
 display.border_inset). Other query parameters (frame diagnostics) are ignored.
+
+Each frame can also count from its own starting Pokemon (chosen on its setup page):
+
+  start=<national dex number>&since=<YYYY-MM-DD>
+
+The frame shows Pokemon #start on the day `since` and moves up one a day after that,
+wrapping (or stopping) as pokemon.cycle_all_pokemon says. Leave `since` out to show
+#start today: a newly set-up frame does that, then saves the X-Frame-Date of its first
+picture as its `since`. Without `start` the config's pokemon section decides.
 The content area (size minus the inset on every side) must be at least
 MIN_CONTENT_W x MIN_CONTENT_H, or the request is answered with 400.
 
@@ -64,11 +73,12 @@ FIRMWARE_TYPES = {".txt": "text/plain; charset=utf-8", ".bin": "application/octe
 MIN_SIZE, MAX_WIDTH, MAX_HEIGHT = 200, 1600, 1200
 MAX_INSET = 100
 MIN_CONTENT_W, MIN_CONTENT_H = 400, 300
-MAX_CACHED_SIZES = 16  # distinct (width, height, inset) renders kept per day
+MAX_CACHED_SIZES = 32  # distinct (width, height, inset, pokemon) renders kept per day
+MAX_POKEMON_ID = 1025
 
 
 class BadFrameRequest(ValueError):
-    """The requested size or inset is outside what the renderer can lay out."""
+    """The requested size, inset or start is outside what the renderer can do."""
 
 
 def frame_spec(params, default_width, default_height, default_inset):
@@ -98,6 +108,27 @@ def frame_spec(params, default_width, default_height, default_inset):
     return width, height, inset
 
 
+def frame_start(params):
+    """(start_id, since_date or None) from the request's query parameters, or None for the config's start."""
+    raw = params.get("start")
+    if raw is None or raw == "":
+        return None
+    try:
+        start = int(raw)
+    except ValueError:
+        raise BadFrameRequest(f"start must be a Pokedex number, got {raw!r}")
+    if not 1 <= start <= MAX_POKEMON_ID:
+        raise BadFrameRequest(f"start must be between 1 and {MAX_POKEMON_ID}, got {start}")
+    raw = params.get("since")
+    if raw is None or raw == "":
+        return start, None
+    try:
+        since = date.fromisoformat(raw)
+    except ValueError:
+        raise BadFrameRequest(f"since must be a date like 2026-12-01, got {raw!r}")
+    return start, since
+
+
 class FrameRenderer:
     """Renders the day's image once per requested size and keeps it until the date changes."""
 
@@ -115,14 +146,17 @@ class FrameRenderer:
         )
         self._lock = threading.Lock()
         self._day = None
-        self._frames = {}  # (width, height, inset) -> frame, all for self._day
+        self._frames = {}  # (width, height, inset, pokemon id or None) -> frame, all for self._day
 
     def spec(self, params):
         """(width, height, inset) for a request; raises BadFrameRequest."""
         return frame_spec(params, *self.default_spec)
 
-    def today(self, spec=None):
-        """Return (day, bin_bytes, png_bytes, etag) for the current local date at spec."""
+    def today(self, spec=None, start=None):
+        """Return (day, bin_bytes, png_bytes, etag, pokemon_id) for the current local date at spec.
+
+        start is frame_start()'s (start_id, since) for a frame that counts from its own Pokemon.
+        """
         spec = spec or self.default_spec
         with self._lock:
             while True:
@@ -130,19 +164,26 @@ class FrameRenderer:
                 if day != self._day:
                     self._frames = {}
                     self._day = day
-                frame = self._frames.get(spec)
+                pokemon = None
+                if start is not None:
+                    start_id, since = start
+                    pokemon = self.calendar.get_pokemon_info_for_date(day, start_id, since or day)
+                key = spec + (pokemon["id"] if pokemon else None,)
+                frame = self._frames.get(key)
                 if frame is not None:
                     return frame
-                frame = self._render(day, *spec)
+                frame = self._render(day, *spec, pokemon=pokemon)
                 if datetime.now().date() != day:
                     continue  # midnight passed while rendering: render the new day
                 if len(self._frames) >= MAX_CACHED_SIZES:
                     self._frames.pop(next(iter(self._frames)))  # drop the oldest size
-                self._frames[spec] = frame
+                self._frames[key] = frame
                 return frame
 
-    def _render(self, day: date, width: int, height: int, inset: int):
-        image = self.calendar.create_display_image(width=width, height=height, inset=inset)
+    def _render(self, day: date, width: int, height: int, inset: int, pokemon=None):
+        # The configured Pokemon is chosen here too (not left to the calendar) so the response can name it
+        pokemon = pokemon or self.calendar.get_pokemon_info_for_date(day)
+        image = self.calendar.create_display_image(width=width, height=height, inset=inset, pokemon=pokemon)
         if image.size != (width, height):
             raise RuntimeError(f"unexpected image size {image.size}, expected {(width, height)}")
         if image.mode != "1":
@@ -152,12 +193,12 @@ class FrameRenderer:
             raise RuntimeError(f"unexpected buffer length {len(raw)}")
         png = BytesIO()
         image.save(png, format="PNG")
-        etag = '"%s-%dx%d-i%d-%s"' % (
-            day.isoformat(), width, height, inset, hashlib.sha1(raw).hexdigest()[:12]
+        etag = '"%s-%dx%d-i%d-p%d-%s"' % (
+            day.isoformat(), width, height, inset, pokemon["id"], hashlib.sha1(raw).hexdigest()[:12]
         )
-        logging.info("Rendered frame for %s at %dx%d inset %d (%d bytes), etag %s",
-                     day, width, height, inset, len(raw), etag)
-        return (day, raw, png.getvalue(), etag)
+        logging.info("Rendered frame for %s at %dx%d inset %d, Pokemon #%d (%d bytes), etag %s",
+                     day, width, height, inset, pokemon["id"], len(raw), etag)
+        return (day, raw, png.getvalue(), etag, pokemon["id"])
 
 
 def create_app(config_file=CONFIG_FILE, firmware_dir=FIRMWARE_DIR):
@@ -168,9 +209,10 @@ def create_app(config_file=CONFIG_FILE, firmware_dir=FIRMWARE_DIR):
     def serve(request: Request, png: bool):
         try:
             spec = renderer.spec(request.query_params)
+            start = frame_start(request.query_params)
         except BadFrameRequest as e:
             return Response(content=str(e) + "\n", status_code=400, media_type="text/plain")
-        day, raw, png_bytes, etag = renderer.today(spec)
+        day, raw, png_bytes, etag, pokemon_id = renderer.today(spec, start)
         width, height, inset = spec
         headers = {
             "ETag": etag,
@@ -179,6 +221,7 @@ def create_app(config_file=CONFIG_FILE, firmware_dir=FIRMWARE_DIR):
             "X-Frame-Width": str(width),
             "X-Frame-Height": str(height),
             "X-Frame-Inset": str(inset),
+            "X-Frame-Pokemon": str(pokemon_id),
         }
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers=headers)
